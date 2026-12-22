@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 from generate_dataset import (
@@ -56,3 +58,12 @@ def test_control_variate_helps_with_few_paths():
         for cv in (False, True)
     }
     assert rmse[True] < rmse[False] / 4
+
+
+def test_read_only_parameters_do_not_warn():
+    """Les tableaux issus de pandas sont en lecture seule : ils doivent être acceptés sans avertissement."""
+    p = sample_option_parameters(4, seed=1)
+    p.setflags(write=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        monte_carlo_asian_call_gpu(p, n_paths=100)

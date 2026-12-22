@@ -223,7 +223,7 @@ def monte_carlo_asian_call_gpu(
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    params_arr = np.asarray(params, dtype=np.float64)
+    params_arr = np.array(params, dtype=np.float64)  # copie : PyTorch refuse les tableaux en lecture seule
     if params_arr.ndim != 2 or params_arr.shape[1] != 5:
         raise ValueError(f"params doit être de forme (N, 5), reçu {params_arr.shape}")
 
