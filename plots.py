@@ -58,7 +58,7 @@ def plot_predictions_vs_real(
     top = float(max(y_test.max(), y_pred.max()))
     axes[0].plot([0, top], [0, top], color=INK, linewidth=1.0, linestyle="--", label="Prédiction parfaite")
     axes[0].set(xlabel="Prix Monte Carlo (€)", ylabel="Prix du réseau (€)")
-    axes[0].set_title(f"SiLU différentiel : R² = {metrics['r2']:.6f}, RMSE = {metrics['rmse']:.4f} €")
+    axes[0].set_title(f"SiLU différentiel : RMSE = {metrics['rmse']:.4f} €, MAE = {metrics['mae']:.4f} €")
     axes[0].legend(loc="upper left")
 
     residuals = y_pred - y_test
@@ -119,10 +119,8 @@ def plot_greeks(
         bottom.axhline(0.0, color=INK, linewidth=1.0)
         for kind, curve in curves.items():
             top.plot(spot, curve[key], color=COLORS[kind], linewidth=1.6, label=LABELS[kind])
-            bottom.plot(spot, curve[key] - reference[key], color=COLORS[kind], linewidth=1.6)
-        smooth = np.concatenate([(curves[k][key] - reference[key]) for k in ("silu", "silu_diff")])
-        limit = 1.6 * float(np.abs(smooth).max()) or 1.0
-        bottom.set_ylim(-limit, limit)
+            if kind != "relu":
+                bottom.plot(spot, curve[key] - reference[key], color=COLORS[kind], linewidth=1.6)
         top.set_title(name + (" (jamais appris)" if key == "gamma" else ""))
         bottom.set_title(f"Erreur sur {name}")
         bottom.set_xlabel("Spot S (€)")
@@ -131,7 +129,7 @@ def plot_greeks(
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="outside upper center", ncols=4)
     fig.supxlabel(
-        "K = 100, T = 1 an, r = 3 %, σ = 25 %. En bas, l'erreur du ReLU sort parfois du cadre.",
+        "K = 100, T = 1 an, r = 3 %, σ = 25 %. En bas, le ReLU est omis : son erreur, bien plus grande, écraserait les deux autres.",
         fontsize=9.5, color=MUTED,
     )
     _save(fig, path)
@@ -191,7 +189,7 @@ def plot_benchmark(bench: Dict[str, Any], path: Path) -> None:
     axes[1].set_yticks(range(len(rows)), [r[0] for r in rows])
     axes[1].invert_yaxis()
     axes[1].set_xscale("log")
-    axes[1].set_xlim(min(values) / 3, max(values) * 12)
+    axes[1].set_xlim(min(values) / 3, max(values) * 60)
     axes[1].grid(axis="y", visible=False)
     axes[1].set_xlabel("Temps par option (µs, log)")
     axes[1].set_title("Temps de calcul à précision égale")
