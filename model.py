@@ -7,9 +7,10 @@ Gamma n'est jamais appris : il sert de test indépendant de la qualité des dér
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import time
 from dataclasses import dataclass, fields
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -269,3 +270,68 @@ def train_model(
     if label:
         print(f"[{label}] {n_updates:,} mises à jour en {history['train_time_s']:.0f} s | MSE val (norm.) {best_val:.2e}")
     return history
+
+
+@dataclass(frozen=True)
+class TrainingJob:
+    """Un entraînement : modèle, graine, taille du jeu d'entraînement et poids de la perte différentielle."""
+
+    kind: str
+    seed: int
+    size: int
+    n_updates: int
+    lambda_delta: float = 0.0
+    lambda_vega: float = 0.0
+
+
+def run_job(
+    job: TrainingJob, train: TrainingData, val: TrainingData, device: torch.device
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Exécute un entraînement et renvoie (poids du réseau, historique)."""
+    data = train.subset(job.size)
+    model = build_model(job.kind, data, seed=job.seed)
+    history = train_model(
+        model, data, val, device,
+        n_updates=job.n_updates,
+        lambda_bs=0.0 if job.kind == "relu" else 10.0,
+        lambda_delta=job.lambda_delta,
+        lambda_vega=job.lambda_vega,
+        seed=job.seed,
+        label=f"{job.kind}, graine {job.seed}, {job.size:,} options",
+    )
+    return {k: v.cpu().numpy() for k, v in model.state_dict().items()}, history
+
+
+_worker: Dict[str, Any] = {}
+
+
+def _init_worker(train: TrainingData, val: TrainingData, devices: "mp.Queue[str]") -> None:
+    _worker.update(train=train, val=val, device=torch.device(devices.get()))
+
+
+def _run_job_in_worker(job: TrainingJob) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    return run_job(job, _worker["train"], _worker["val"], _worker["device"])
+
+
+def run_jobs(
+    jobs: Sequence[TrainingJob], train: TrainingData, val: TrainingData, workers_per_gpu: int = 2
+) -> List[Tuple[Dict[str, np.ndarray], Dict[str, Any]]]:
+    """Répartit les entraînements sur tous les GPU disponibles (en série sur CPU). Conserve l'ordre de `jobs`."""
+    if not torch.cuda.is_available():
+        return [run_job(job, train, val, torch.device("cpu")) for job in jobs]
+    names = [f"cuda:{i}" for i in range(torch.cuda.device_count())] * workers_per_gpu
+    ctx = mp.get_context("spawn")
+    devices = ctx.Queue()
+    for name in names:
+        devices.put(name)
+    with ctx.Pool(len(names), initializer=_init_worker, initargs=(train, val, devices)) as pool:
+        return pool.map(_run_job_in_worker, jobs, chunksize=1)
+
+
+def restore_model(
+    job: TrainingJob, state: Dict[str, np.ndarray], train: TrainingData, device: torch.device
+) -> AsianPricingNet:
+    """Reconstruit un réseau entraîné à partir de ses poids."""
+    model = build_model(job.kind, train.subset(job.size), seed=job.seed)
+    model.load_state_dict({k: torch.as_tensor(v) for k, v in state.items()})
+    return model.to(device).eval()

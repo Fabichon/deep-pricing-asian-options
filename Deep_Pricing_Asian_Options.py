@@ -1,54 +1,96 @@
 """
-Deep Pricing d'Options Exotiques sans formule analytique (Monte Carlo -> Réseau de neurones)
-============================================================================================
-Option Call Asiatique arithmétique à moyenne discrète (M = 50 constatations).
-Compare un MLP lisse (SiLU + contrainte de non-arbitrage) à une baseline ReLU sur :
-  1. Précision des prix (métriques float64 sans biais de normalisation)
-  2. Respect des bornes de non-arbitrage (C >= 0, C <= C_BS, Delta in [0, 1])
-  3. Qualité des Greeks par autodifférentiation PyTorch (Delta, Vega, Gamma) vs Monte Carlo
-  4. Benchmark honnête de performance (NN GPU vs MC GPU PyTorch vs MC CPU NumPy)
+Deep pricing d'options asiatiques par differential learning
+============================================================
+Call asiatique arithmétique à moyenne discrète (50 constatations), sans formule fermée.
+
+Trois réseaux de même architecture sont comparés :
+  - `relu`      : apprend le prix, activation ReLU (baseline) ;
+  - `silu`      : apprend le prix, activation lisse et pénalité de non-arbitrage ;
+  - `silu_diff` : même réseau, apprend le prix, Delta et Vega (differential learning).
+
+Le pipeline mesure la précision du prix et des Greeks, l'effet de la taille du jeu d'entraînement, et la vitesse
+contre un Monte Carlo avec variable de contrôle, à précision égale.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
-import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, TensorDataset
 
-from model import AsianPricingNet, compute_autograd_greeks, train_model
-from generate_dataset import (
-    FEATURE_COLUMNS,
-    PARAM_BOUNDS,
-    black_scholes_call,
-    generate_dataset,
-    monte_carlo_asian_call_cpu_numpy,
-    monte_carlo_asian_call_gpu,
-    sample_option_parameters,
-    set_all_seeds,
+import plots
+from benchmark import run_benchmark
+from generate_dataset import FEATURE_COLUMNS, generate_dataset, monte_carlo_asian_call_gpu
+from model import (
+    AsianPricingNet,
+    TrainingData,
+    TrainingJob,
+    compute_autograd_greeks,
+    restore_model,
+    run_job,
+    run_jobs,
 )
-
-# Style graphique cohérent
-sns.set_style("whitegrid")
-plt.rcParams["figure.figsize"] = (10, 6)
-plt.rcParams["font.size"] = 11
 
 SEED = 42
 N_STEPS = 50
 DATASET_PATH = Path("asian_options_dataset.csv")
+QUICK_DATASET_PATH = Path("asian_options_dataset_quick.csv")
+KINDS = ("relu", "silu", "silu_diff")
+LABEL_COLUMNS = ["Asian_Call_Price", "MC_Std_Error", "BS_Call_Price", "Geom_Asian_Price", "MC_Delta", "MC_Vega", "MC_Gamma"]
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    """Taille des calculs du pipeline."""
+
+    n_samples: int = 100_000
+    n_paths: int = 100_000
+    n_updates: int = 27_400
+    seeds: Tuple[int, ...] = (42, 43, 44)
+    curve_sizes: Tuple[int, ...] = (1_000, 5_000, 20_000, 70_000)
+    lambda_grid: Tuple[float, ...] = (0.1, 1.0)
+    n_greek_options: int = 2_000
+    n_greek_paths: int = 400_000
+    n_ref_options: int = 2_000
+    n_ref_paths: int = 1_000_000
+    bench_sizes: Tuple[int, ...] = (10_000, 100_000, 1_000_000)
+
+
+FULL = PipelineConfig()
+QUICK = PipelineConfig(
+    n_samples=5_000, n_paths=20_000, n_updates=2_000, seeds=(42,), curve_sizes=(1_000, 3_500),
+    n_greek_options=500, n_greek_paths=100_000, n_ref_options=500, n_ref_paths=100_000, bench_sizes=(10_000, 100_000),
+)
+
+
+def load_dataset(path: Path) -> pd.DataFrame:
+    """Charge le dataset et vérifie que tous les labels nécessaires sont présents."""
+    df = pd.read_csv(path)
+    missing = [c for c in FEATURE_COLUMNS + LABEL_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"Colonnes absentes de {path} : {', '.join(missing)}. "
+            "Régénérer le dataset avec : python generate_dataset.py --with-greeks"
+        )
+    return df
+
+
+def to_training_data(df: pd.DataFrame) -> TrainingData:
+    return TrainingData(
+        X=df[FEATURE_COLUMNS].to_numpy(dtype=np.float64),
+        price=df["Asian_Call_Price"].to_numpy(dtype=np.float64),
+        bs=df["BS_Call_Price"].to_numpy(dtype=np.float64),
+        delta=df["MC_Delta"].to_numpy(dtype=np.float64),
+        vega=df["MC_Vega"].to_numpy(dtype=np.float64),
+    )
 
 
 def evaluate_pricing_and_no_arbitrage(
@@ -56,6 +98,7 @@ def evaluate_pricing_and_no_arbitrage(
     X_test: np.ndarray,
     y_test: np.ndarray,
     bs_test: np.ndarray,
+    geom_test: np.ndarray,
     device: torch.device,
 ) -> Tuple[Dict[str, float], Dict[str, np.ndarray]]:
     """Évalue la précision en float64 sur y_test réel et vérifie les bornes de non-arbitrage."""
@@ -88,6 +131,8 @@ def evaluate_pricing_and_no_arbitrage(
     above_bs_tol = float(np.mean(y_pred > bs_true + 0.01) * 100.0)
     max_bs_excess = float(np.max(y_pred - bs_true))
 
+    below_geom_tol = float(np.mean(y_pred < np.asarray(geom_test) - 0.01) * 100.0)
+
     delta_in_01 = float(np.mean((deltas >= 0.0) & (deltas <= 1.0)) * 100.0)
     delta_in_01_tol = float(np.mean((deltas >= -0.01) & (deltas <= 1.01)) * 100.0)
 
@@ -114,6 +159,7 @@ def evaluate_pricing_and_no_arbitrage(
         "viol_above_bs_strict_pct": above_bs_strict,
         "viol_above_bs_001_pct": above_bs_tol,
         "max_bs_excess": max_bs_excess,
+        "viol_below_geom_001_pct": below_geom_tol,
         "delta_in_01_strict_pct": delta_in_01,
         "delta_in_01_tol_pct": delta_in_01_tol,
         "delta_min": float(np.min(deltas)),
@@ -122,494 +168,193 @@ def evaluate_pricing_and_no_arbitrage(
     return metrics, greeks
 
 
-def plot_convergence(hist_silu: Dict[str, Any], hist_relu: Dict[str, Any], out_path: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
-    epochs = np.arange(1, len(hist_silu["train_losses"]) + 1)
-
-    # Linéaire (zoom post-warmup epoch >= 10)
-    axes[0].plot(epochs, hist_silu["train_losses"], label="SiLU Train", linewidth=2.0, color="#1f77b4")
-    axes[0].plot(epochs, hist_silu["val_losses"], label="SiLU Val", linewidth=2.0, linestyle="--", color="#0b3d91")
-    axes[0].plot(epochs, hist_relu["train_losses"], label="ReLU Train", linewidth=1.8, color="#ff7f0e", alpha=0.85)
-    axes[0].plot(epochs, hist_relu["val_losses"], label="ReLU Val", linewidth=1.8, linestyle="--", color="#b84a00", alpha=0.85)
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("MSE normalisée")
-    axes[0].set_title("Convergence de l'entraînement (SiLU vs ReLU)")
-    axes[0].legend()
-    axes[0].grid(alpha=0.3)
-
-    # Logarithmique + LR
-    axes[1].plot(epochs, hist_silu["train_losses"], label="SiLU Train", linewidth=2.0, color="#1f77b4")
-    axes[1].plot(epochs, hist_silu["val_losses"], label="SiLU Val", linewidth=2.0, linestyle="--", color="#0b3d91")
-    axes[1].plot(epochs, hist_relu["train_losses"], label="ReLU Train", linewidth=1.8, color="#ff7f0e", alpha=0.85)
-    axes[1].plot(epochs, hist_relu["val_losses"], label="ReLU Val", linewidth=1.8, linestyle="--", color="#b84a00", alpha=0.85)
-    axes[1].set_yscale("log")
-    axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("MSE normalisée (échelle log)")
-    axes[1].set_title("Convergence (Échelle Log + CosineAnnealingLR)")
-    axes[1].legend(loc="upper right")
-    axes[1].grid(alpha=0.3, which="both")
-
-    ax_lr = axes[1].twinx()
-    ax_lr.plot(epochs, hist_silu["lrs"], color="gray", linestyle=":", linewidth=1.4, label="LR")
-    ax_lr.set_ylabel("Learning Rate", color="gray")
-    ax_lr.tick_params(axis="y", labelcolor="gray")
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+def select_lambdas(
+    train: TrainingData, val: TrainingData, grid: Sequence[float] = (0.1, 1.0), n_updates: int = 27_400
+) -> Tuple[Tuple[float, float], List[Dict[str, float]]]:
+    """
+    Choisit (lambda_delta, lambda_vega) sur la validation : plus petite somme des MSE normalisées
+    du prix, de Delta et de Vega. Le jeu de test n'intervient jamais ici.
+    """
+    jobs = [TrainingJob("silu_diff", SEED, len(train.X), n_updates, ld, lv) for ld in grid for lv in grid]
+    scores = []
+    for job, (_, hist) in zip(jobs, run_jobs(jobs, train, val)):
+        errors = {"price": hist["best_val_mse_norm"], **hist["val_greeks_norm"]}
+        scores.append(
+            {"lambda_delta": job.lambda_delta, "lambda_vega": job.lambda_vega, **errors, "total": sum(errors.values())}
+        )
+    best = min(scores, key=lambda s: s["total"])
+    return (best["lambda_delta"], best["lambda_vega"]), scores
 
 
-def plot_predictions_vs_real(
-    y_test: np.ndarray,
-    y_pred: np.ndarray,
-    bs_test: np.ndarray,
-    mc_se_test: np.ndarray,
-    metrics: Dict[str, float],
-    out_path: Path,
-) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.8))
-
-    # Sous-échantillon visuel si nécessaire pour lisibilité (tous les 15k points avec faible alpha)
-    axes[0].scatter(y_test, y_pred, alpha=0.25, s=10, color="#1f77b4", label="NN SiLU (Asiatique)")
-    lim_max = float(max(y_test.max(), y_pred.max()))
-    axes[0].plot([0, lim_max], [0, lim_max], "r--", linewidth=2.0, label="Prédiction parfaite (y = x)")
-    axes[0].set_xlabel("Prix réel Monte Carlo GPU (€)")
-    axes[0].set_ylabel("Prix prédit Neural Network (€)")
-    axes[0].set_title(
-        f"Prix Prédits vs Vérité Terrain MC\n"
-        f"R² = {metrics['r2']:.6f} | RMSE = {metrics['rmse']:.4f}€ | MAE = {metrics['mae']:.4f}€"
-    )
-    axes[0].legend()
-    axes[0].grid(alpha=0.3)
-
-    # Distribution des résidus vs bruit Monte Carlo moyen
-    residuals = y_pred - y_test
-    clip_bound = float(np.percentile(np.abs(residuals), 99.5))
-    axes[1].hist(
-        residuals,
-        bins=80,
-        range=(-clip_bound, clip_bound),
-        color="#1f77b4",
-        alpha=0.75,
-        edgecolor="white",
-        density=True,
-        label="Résidus NN (Prédiction − MC)",
-    )
-    mean_mc_se = float(np.mean(mc_se_test))
-    axes[1].axvline(-1.96 * mean_mc_se, color="#d62728", linestyle="--", linewidth=1.8,
-                    label=f"IC 95% MC moyen (±{1.96 * mean_mc_se:.4f}€)")
-    axes[1].axvline(1.96 * mean_mc_se, color="#d62728", linestyle="--", linewidth=1.8)
-    axes[1].axvline(0.0, color="black", linestyle="-", linewidth=1.2)
-    axes[1].set_xlabel("Résidu (Prédiction NN − Prix MC) [€]")
-    axes[1].set_ylabel("Densité")
-    axes[1].set_title(
-        f"Distribution des résidus (biais = {np.mean(residuals):+.4f}€)\n"
-        f"Écart moyen BS − Asiatique = {np.mean(bs_test - y_test):.2f}€"
-    )
-    axes[1].legend()
-    axes[1].grid(alpha=0.3)
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+def _mean_std(rows: List[Dict[str, float]]) -> Dict[str, Dict[str, float]]:
+    return {k: {"mean": float(np.mean([r[k] for r in rows])), "std": float(np.std([r[k] for r in rows]))} for k in rows[0]}
 
 
-def plot_error_heatmap(
-    X_test: np.ndarray,
-    y_test: np.ndarray,
-    y_pred: np.ndarray,
-    out_path: Path,
-) -> None:
-    df_err = pd.DataFrame(
-        {
-            "Moneyness": X_test[:, 0] / X_test[:, 1],
-            "T": X_test[:, 2],
-            "Sigma": X_test[:, 4],
-            "AbsError": np.abs(y_pred - y_test),
-        }
-    )
-
-    m_bins = [0.33, 0.7, 0.85, 0.95, 1.05, 1.2, 1.5, 3.01]
-    m_labels = ["<0.70", "0.70-0.85", "0.85-0.95", "0.95-1.05", "1.05-1.20", "1.20-1.50", ">1.50"]
-    t_bins = [0.1, 0.4, 0.8, 1.2, 1.6, 2.01]
-    t_labels = ["0.1-0.4", "0.4-0.8", "0.8-1.2", "1.2-1.6", "1.6-2.0"]
-    s_bins = [0.10, 0.18, 0.26, 0.34, 0.42, 0.51]
-    s_labels = ["10-18%", "18-26%", "26-34%", "34-42%", "42-50%"]
-
-    df_err["M_bin"] = pd.cut(df_err["Moneyness"], bins=m_bins, labels=m_labels)
-    df_err["T_bin"] = pd.cut(df_err["T"], bins=t_bins, labels=t_labels)
-    df_err["S_bin"] = pd.cut(df_err["Sigma"], bins=s_bins, labels=s_labels)
-
-    piv_mt = df_err.pivot_table(index="T_bin", columns="M_bin", values="AbsError", aggfunc="mean", observed=False)
-    piv_ms = df_err.pivot_table(index="S_bin", columns="M_bin", values="AbsError", aggfunc="mean", observed=False)
-
-    fig, axes = plt.subplots(1, 2, figsize=(15, 5.6))
-    sns.heatmap(
-        piv_mt, annot=True, fmt=".4f", cmap="YlOrRd", ax=axes[0],
-        cbar_kws={"label": "MAE (€)"}, linewidths=0.4
-    )
-    axes[0].set_title("MAE (€) selon Moneyness (S/K) et Maturité (T)")
-    axes[0].set_xlabel("Moneyness (S / K)")
-    axes[0].set_ylabel("Maturité T (années)")
-
-    sns.heatmap(
-        piv_ms, annot=True, fmt=".4f", cmap="YlOrRd", ax=axes[1],
-        cbar_kws={"label": "MAE (€)"}, linewidths=0.4
-    )
-    axes[1].set_title("MAE (€) selon Moneyness (S/K) et Volatilité (σ)")
-    axes[1].set_xlabel("Moneyness (S / K)")
-    axes[1].set_ylabel("Volatilité σ")
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+def _greek_metrics(reference: Dict[str, np.ndarray], predicted: Dict[str, np.ndarray]) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for key in ("delta", "vega", "gamma"):
+        out[f"{key}_r2"] = float(r2_score(reference[key], predicted[key]))
+        out[f"{key}_mae"] = float(mean_absolute_error(reference[key], predicted[key]))
+        out[f"{key}_rmse"] = float(np.sqrt(mean_squared_error(reference[key], predicted[key])))
+    return out
 
 
-def plot_greeks_comparison(
-    spot_grid: np.ndarray,
-    mc_curve: Dict[str, np.ndarray],
-    silu_curve: Dict[str, np.ndarray],
-    relu_curve: Dict[str, np.ndarray],
-    mc_sub: Dict[str, np.ndarray],
-    silu_sub: Dict[str, np.ndarray],
-    greek_metrics: Dict[str, Dict[str, float]],
-    out_path: Path,
-) -> None:
-    fig, axes = plt.subplots(2, 3, figsize=(16, 9.5))
-
-    configs = [
-        ("delta", "Delta (∂C / ∂S)", "Delta"),
-        ("vega", "Vega (∂C / ∂σ)", "Vega"),
-        ("gamma", "Gamma (∂²C / ∂S²)", "Gamma"),
-    ]
-
-    for col, (key, title, ylabel) in enumerate(configs):
-        # Ligne 1 : courbes 1D en fonction du Spot S (K=100, T=1, r=3%, sigma=25%)
-        ax_top = axes[0, col]
-        ax_top.plot(spot_grid, mc_curve[key], "k-", linewidth=2.4, label="Monte Carlo Réf. (400k)")
-        ax_top.plot(spot_grid, silu_curve[key], "--", color="#1f77b4", linewidth=2.2, label="NN SiLU (autograd)")
-        ax_top.plot(spot_grid, relu_curve[key], ":", color="#ff7f0e", linewidth=2.0, label="NN ReLU (autograd)")
-        ax_top.axvline(100.0, color="gray", linestyle="-.", linewidth=1.0, alpha=0.6)
-        ax_top.set_title(f"{title} vs Spot S (K=100, T=1, σ=25%)")
-        ax_top.set_xlabel("Spot S (€)")
-        ax_top.set_ylabel(ylabel)
-        ax_top.legend(fontsize=9)
-        ax_top.grid(alpha=0.3)
-
-        # Ligne 2 : scatter out-of-sample (2 000 options test, MC 400k vs autograd SiLU)
-        ax_bot = axes[1, col]
-        y_ref = mc_sub[key]
-        y_nn = silu_sub[key]
-        ax_bot.scatter(y_ref, y_nn, alpha=0.35, s=14, color="#1f77b4")
-        lo = float(min(y_ref.min(), y_nn.min()))
-        hi = float(max(y_ref.max(), y_nn.max()))
-        ax_bot.plot([lo, hi], [lo, hi], "r--", linewidth=1.8)
-        m = greek_metrics["silu"][key]
-        ax_bot.set_title(f"SiLU {ylabel} vs MC (2 000 tests)\nR² = {m['r2']:.5f} | MAE = {m['mae']:.5f}")
-        ax_bot.set_xlabel(f"{ylabel} MC Référence")
-        ax_bot.set_ylabel(f"{ylabel} NN SiLU (autograd)")
-        ax_bot.grid(alpha=0.3)
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_benchmark(bench: Dict[str, Any], out_path: Path) -> None:
-    sizes_int = [10_000, 100_000, 1_000_000]
-    labels = ["10 000", "100 000", "1 000 000"]
-
-    nn_pure = [bench["sizes"][str(n)]["nn_gpu_pure_ms"] for n in sizes_int]
-    nn_copy = [bench["sizes"][str(n)]["nn_gpu_copy_ms"] for n in sizes_int]
-    mc_gpu = [bench["sizes"][str(n)]["mc_gpu_ms"] for n in sizes_int]
-    mc_cpu = [bench["sizes"][str(n)]["mc_cpu_ms"] for n in sizes_int]
-
-    sp_gpu = [bench["sizes"][str(n)]["speedup_nn_pure_vs_mc_gpu"] for n in sizes_int]
-    sp_copy = [bench["sizes"][str(n)]["speedup_nn_copy_vs_mc_gpu"] for n in sizes_int]
-
-    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.6))
-
-    x = np.arange(len(labels))
-    width = 0.19
-    b1 = axes[0].bar(x - 1.5 * width, nn_pure, width, label="NN GPU pur (float32)", color="#1f77b4")
-    b2 = axes[0].bar(x - 0.5 * width, nn_copy, width, label="NN GPU + copie CPU", color="#5da5da")
-    b3 = axes[0].bar(x + 0.5 * width, mc_gpu, width, label=f"MC GPU PyTorch ({bench['mc_paths_bench']:,} paths)", color="#ff7f0e")
-    b4 = axes[0].bar(x + 1.5 * width, mc_cpu, width, label=f"MC CPU NumPy* ({bench['mc_paths_bench']:,} paths)", color="#d62728")
-
-    axes[0].set_yscale("log")
-    axes[0].set_xticks(x)
-    axes[0].set_xticklabels(labels)
-    axes[0].set_xlabel("Nombre d'options pricées")
-    axes[0].set_ylabel("Temps d'exécution (ms, échelle log)")
-    axes[0].set_title("Temps de pricing : Neural Network vs Monte Carlo")
-    axes[0].legend(fontsize=9)
-    axes[0].grid(alpha=0.3, axis="y", which="both")
-
-    for bars in (b1, b3, b4):
-        for bar in bars:
-            val = bar.get_height()
-            txt = f"{val:.2f}ms" if val < 1000 else f"{val/1000:.1f}s"
-            axes[0].text(
-                bar.get_x() + bar.get_width() / 2.0,
-                val * 1.15,
-                txt,
-                ha="center",
-                va="bottom",
-                fontsize=8,
-                rotation=0,
-            )
-
-    # Panel 2 : Speedup GPU vs GPU
-    w2 = 0.32
-    s1 = axes[1].bar(x - w2 / 2, sp_gpu, w2, label="NN GPU (pur) vs MC GPU", color="#2ca02c")
-    s2 = axes[1].bar(x + w2 / 2, sp_copy, w2, label="NN GPU (+ copie CPU) vs MC GPU", color="#98df8a")
-    axes[1].set_xticks(x)
-    axes[1].set_xticklabels(labels)
-    axes[1].set_xlabel("Nombre d'options pricées")
-    axes[1].set_ylabel("Facteur d'accélération (×)")
-    axes[1].set_title("Speedup réel GPU vs GPU (PyTorch NN vs PyTorch MC)")
-    axes[1].legend(fontsize=9)
-    axes[1].grid(alpha=0.3, axis="y")
-
-    for bars in (s1, s2):
-        for bar in bars:
-            val = bar.get_height()
-            axes[1].text(
-                bar.get_x() + bar.get_width() / 2.0,
-                val + max(sp_gpu) * 0.02,
-                f"×{val:,.0f}",
-                ha="center",
-                va="bottom",
-                fontsize=9.5,
-                fontweight="bold",
-            )
-
-    fig.text(
-        0.5, -0.02,
-        "* MC CPU NumPy mesuré directement à 10k options et extrapolé linéairement à 100k et 1M à partir du débit CPU mesuré.",
-        ha="center", fontsize=9, color="#444444", style="italic",
-    )
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+def _load_or_generate(path: Path, cfg: PipelineConfig) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    meta_path = path.with_suffix(".meta.json")
+    if not path.exists():
+        generate_dataset(path, n_samples=cfg.n_samples, n_paths=cfg.n_paths, n_steps=N_STEPS, seed=SEED, compute_greeks=True)
+    elif not meta_path.exists():
+        raise ValueError(f"{meta_path} est absent : régénérer le dataset avec python generate_dataset.py --with-greeks")
+    return load_dataset(path), json.loads(meta_path.read_text(encoding="utf-8"))
 
 
 def run_full_pipeline(
-    dataset_path: Path = DATASET_PATH,
-    epochs: int = 200,
-    batch_size: int = 512,
-    save_dir: Path = Path("."),
+    dataset_path: Path | None = None, save_dir: Path = Path("."), quick: bool = False
 ) -> Dict[str, Any]:
-    set_all_seeds(SEED)
+    """Exécute toute l'étude, écrit les six graphiques et `results_summary.json`, et renvoie le résumé."""
+    cfg = QUICK if quick else FULL
+    dataset_path = Path(dataset_path or (QUICK_DATASET_PATH if quick else DATASET_PATH))
+    save_dir = Path(save_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    print("=" * 74)
-    print("DEEP PRICING — OPTIONS CALL ASIATIQUES ARITHMÉTIQUES (MONTE CARLO -> NN)")
-    print("=" * 74)
-    print(f"PyTorch : {torch.__version__} | Device : {device} ({gpu_name})")
+    print(f"PyTorch {torch.__version__} sur {gpu_name}, mode {'réduit' if quick else 'complet'}")
 
-    # 1. Chargement ou génération du dataset
-    if not dataset_path.exists():
-        print(f"Dataset absent ({dataset_path}), génération en cours...")
-        df = generate_dataset(output_path=dataset_path, seed=SEED, with_greeks=True) if False else generate_dataset(
-            output_path=dataset_path, n_samples=100_000, n_paths=100_000, n_steps=N_STEPS, seed=SEED, compute_greeks=True
-        )
-    else:
-        df = pd.read_csv(dataset_path)
-    print(f"\n📊 Dataset chargé : {df.shape[0]:,} options × {df.shape[1]} colonnes")
-    print(
-        f"   Erreur Std MC (100k paths) : moyenne={df['MC_Std_Error'].mean():.5f}€ | "
-        f"médiane={df['MC_Std_Error'].median():.5f}€ | P95={df['MC_Std_Error'].quantile(0.95):.5f}€"
+    # 1. Données : 70 % entraînement, 15 % validation, 15 % test
+    df, meta = _load_or_generate(dataset_path, cfg)
+    df_train, df_rest = train_test_split(df, test_size=0.30, random_state=SEED)
+    df_val, df_test = train_test_split(df_rest, test_size=0.50, random_state=SEED)
+    train, val, test = (to_training_data(part) for part in (df_train, df_val, df_test))
+    n_train = len(train.X)
+    print(f"Données : {n_train:,} entraînement, {len(val.X):,} validation, {len(test.X):,} test")
+
+    # 2. Poids de la perte différentielle, choisis sur la validation
+    print("\nChoix des poids de la perte différentielle")
+    (l_delta, l_vega), grid_scores = select_lambdas(train, val, cfg.lambda_grid, cfg.n_updates)
+    print(f"Retenus : lambda_delta = {l_delta}, lambda_vega = {l_vega}")
+
+    # 3. Entraînements : trois modèles sur toutes les données, puis courbe d'apprentissage
+    def make_job(kind: str, seed: int, size: int) -> TrainingJob:
+        weights = (l_delta, l_vega) if kind == "silu_diff" else (0.0, 0.0)
+        return TrainingJob(kind, seed, size, cfg.n_updates, *weights)
+
+    print("\nEntraînements")
+    main_job = make_job("silu_diff", cfg.seeds[0], n_train)
+    # Seul sur le GPU : son temps d'entraînement sert au calcul du seuil de rentabilité
+    results = {main_job: run_job(main_job, train, val, device)}
+    curve_sizes = sorted({min(size, n_train) for size in cfg.curve_sizes} | {n_train})
+    jobs = [make_job(kind, seed, n_train) for kind in KINDS for seed in cfg.seeds]
+    jobs += [make_job(kind, seed, size) for size in curve_sizes[:-1] for kind in ("silu", "silu_diff") for seed in cfg.seeds]
+    jobs = [job for job in jobs if job != main_job]
+    results.update(zip(jobs, run_jobs(jobs, train, val)))
+    models = {job: restore_model(job, state, train, device) for job, (state, _) in results.items()}
+
+    # 4. Précision sur le test : prix contre les labels, Greeks contre un Monte Carlo plus fin
+    X_greeks = test.X[: cfg.n_greek_options]
+    mc_greeks = monte_carlo_asian_call_gpu(
+        X_greeks, n_paths=cfg.n_greek_paths, compute_greeks=True, chunk_size=50, device=device, seed=SEED + 77
     )
-    print(
-        f"   Prix Asiatique moyen = {df['Asian_Call_Price'].mean():.4f}€ vs "
-        f"Call Européen BS moyen = {df['BS_Call_Price'].mean():.4f}€ "
-        f"(décote moyenne = {(df['BS_Call_Price'] - df['Asian_Call_Price']).mean():.4f}€)"
-    )
+    geom_test = df_test["Geom_Asian_Price"].to_numpy()
+    model_summary: Dict[str, Any] = {}
+    main_metrics: Dict[str, float] = {}
+    for kind in KINDS:
+        pricing, greeks = [], []
+        for seed in cfg.seeds:
+            job = make_job(kind, seed, n_train)
+            metrics, _ = evaluate_pricing_and_no_arbitrage(models[job], test.X, test.price, test.bs, geom_test, device)
+            pricing.append(metrics)
+            greeks.append(_greek_metrics(mc_greeks, compute_autograd_greeks(models[job], X_greeks, device)))
+            if job == main_job:
+                main_metrics = metrics
+        model_summary[kind] = {"pricing": _mean_std(pricing), "greeks": _mean_std(greeks)}
 
-    # 2. Split Train / Val / Test (70% / 15% / 15%) sans fuite de données
-    X = df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
-    y = df["Asian_Call_Price"].to_numpy(dtype=np.float64)
-    bs_all = df["BS_Call_Price"].to_numpy(dtype=np.float64)
-    se_all = df["MC_Std_Error"].to_numpy(dtype=np.float64)
+    # 5. Courbe d'apprentissage, sur tout le jeu de test
+    gamma_test = df_test["MC_Gamma"].to_numpy()
+    learning_curve = []
+    for size in curve_sizes:
+        for kind in ("silu", "silu_diff"):
+            for seed in cfg.seeds:
+                out = compute_autograd_greeks(models[make_job(kind, seed, size)], test.X, device)
+                truth = {"price": test.price, "delta": test.delta, "vega": test.vega, "gamma": gamma_test}
+                rmse = {f"rmse_{k}": float(np.sqrt(mean_squared_error(v, out[k]))) for k, v in truth.items()}
+                learning_curve.append({"size": size, "kind": kind, "seed": seed, **rmse})
 
-    idx = np.arange(len(df))
-    idx_train, idx_temp = train_test_split(idx, test_size=0.30, random_state=SEED)
-    idx_val, idx_test = train_test_split(idx_temp, test_size=0.50, random_state=SEED)
-
-    X_train, y_train, bs_train = X[idx_train], y[idx_train], bs_all[idx_train]
-    X_val, y_val, bs_val = X[idx_val], y[idx_val], bs_all[idx_val]
-    X_test, y_test, bs_test, se_test = X[idx_test], y[idx_test], bs_all[idx_test], se_all[idx_test]
-
-    print(f"📂 Split : Train={len(idx_train):,} | Val={len(idx_val):,} | Test={len(idx_test):,}")
-
-    # Paramètres de normalisation calculés strictement sur Train
-    x_mean = X_train.mean(axis=0)
-    x_std = X_train.std(axis=0)
-    y_mean = float(y_train.mean())
-    y_std = float(y_train.std())
-
-    # 3. Entraînement des deux architectures : SiLU (lisse + non-arbitrage) vs ReLU (baseline)
-    print("\n🚀 Entraînement du modèle principal : MLP SiLU (5->128->128->128->1) + Non-Arbitrage...")
-    model_silu = AsianPricingNet(
-        x_mean, x_std, y_mean, y_std,
-        hidden_sizes=(128, 128, 128),
-        activation="silu",
-        positive_output=True,
-        softplus_beta=5.0,
-    )
-    n_params = sum(p.numel() for p in model_silu.parameters())
-    print(f"   Nombre de paramètres : {n_params:,}")
-
-    hist_silu = train_model(
-        model_silu, X_train, y_train, bs_train, X_val, y_val, bs_val,
-        device=device, epochs=epochs, batch_size=batch_size, lr=2e-3,
-        lambda_bs=10.0, seed=SEED, label="SiLU",
-    )
-
-    print("\n🚀 Entraînement de la baseline : MLP ReLU (5->128->128->128->1, sans contrainte)...")
-    model_relu = AsianPricingNet(
-        x_mean, x_std, y_mean, y_std,
-        hidden_sizes=(128, 128, 128),
-        activation="relu",
-        positive_output=False,
-    )
-    hist_relu = train_model(
-        model_relu, X_train, y_train, bs_train, X_val, y_val, bs_val,
-        device=device, epochs=epochs, batch_size=batch_size, lr=2e-3,
-        lambda_bs=0.0, seed=SEED, label="ReLU",
+    # 6. Vitesse à précision égale
+    print("\nBenchmark à précision égale")
+    main_model = models[main_job]
+    train_time = results[main_job][1]["train_time_s"]
+    bench = run_benchmark(
+        main_model, test.X, fixed_cost_s=meta["elapsed_s"] + train_time, device=device,
+        n_ref_options=cfg.n_ref_options, n_ref_paths=cfg.n_ref_paths, sizes=cfg.bench_sizes, seed=SEED,
     )
 
-    # 4. Évaluation rigoureuse (float64 sur y_test réel)
-    metrics_silu, greeks_test_silu = evaluate_pricing_and_no_arbitrage(model_silu, X_test, y_test, bs_test, device)
-    metrics_relu, greeks_test_relu = evaluate_pricing_and_no_arbitrage(model_relu, X_test, y_test, bs_test, device)
-
-    print("\n" + "=" * 74)
-    print("📈 ÉVALUATION SUR LE TEST SET (15 000 options, vérité terrain float64)")
-    print("=" * 74)
-    for name, m in [("SiLU (C∞ + Non-Arbitrage)", metrics_silu), ("ReLU (Baseline)", metrics_relu)]:
-        print(f"\n--- {name} ---")
-        print(f"  R² Score                     : {m['r2']:.6f}")
-        print(f"  MSE / RMSE / MAE             : {m['mse']:.6f} / {m['rmse']:.4f}€ / {m['mae']:.4f}€")
-        print(f"  Global (y>0) Médiane / MAPE  : {m['median_rel_err_global_pct']:.3f}% / {m['mape_global_pct']:.3f}% | <1%: {m['pct_lt_1pct_global']:.2f}%")
-        print(f"  Call ≥ 1€    Médiane / MAPE  : {m['median_rel_err_ge1_pct']:.3f}% / {m['mape_ge1_pct']:.3f}% | <1%: {m['pct_lt_1pct_ge1']:.2f}%")
-        print(f"  Call ≥ 5€    Médiane / MAPE  : {m['median_rel_err_ge5_pct']:.3f}% / {m['mape_ge5_pct']:.3f}% | <1%: {m['pct_lt_1pct_ge5']:.2f}%")
-        print(f"  Non-arbitrage C < 0          : {m['viol_neg_strict_pct']:.2f}% strict | {m['viol_neg_001_pct']:.2f}% (>0.01€) | min={m['min_pred_price']:.5f}€")
-        print(f"  Non-arbitrage C > C_BS       : {m['viol_above_bs_strict_pct']:.2f}% strict | {m['viol_above_bs_001_pct']:.2f}% (>0.01€) | max excès={m['max_bs_excess']:+.5f}€")
-        print(f"  Delta ∈ [0, 1]               : {m['delta_in_01_strict_pct']:.2f}% strict | {m['delta_in_01_tol_pct']:.2f}% (±0.01) | [{m['delta_min']:.4f}, {m['delta_max']:.4f}]")
-
-    # 5. Validation quantitative des Greeks (autograd vs MC haute précision 400k chemins)
-    print("\n📐 Validation des Greeks par PyTorch autograd vs Monte Carlo (400 000 chemins)...")
-    n_greek_eval = 2_000
-    X_greek_sub = X_test[:n_greek_eval]
-    mc_sub = monte_carlo_asian_call_gpu(
-        X_greek_sub, n_paths=400_000, n_steps=N_STEPS, antithetic=True,
-        compute_greeks=True, gamma_rel_bump=0.01, chunk_size=250, device=device, seed=SEED + 77,
+    # 7. Graphiques
+    spot = np.linspace(60.0, 140.0, 81)
+    X_curve = np.column_stack([spot, *(np.full_like(spot, v) for v in (100.0, 1.0, 0.03, 0.25))])
+    reference = monte_carlo_asian_call_gpu(
+        X_curve, n_paths=cfg.n_greek_paths, compute_greeks=True, chunk_size=50, device=device, seed=SEED + 88
     )
-    silu_sub = compute_autograd_greeks(model_silu, X_greek_sub, device=device)
-    relu_sub = compute_autograd_greeks(model_relu, X_greek_sub, device=device)
-
-    greek_metrics: Dict[str, Dict[str, Dict[str, float]]] = {"silu": {}, "relu": {}}
-    for m_key, pred_dict in [("silu", silu_sub), ("relu", relu_sub)]:
-        for g_key in ("delta", "vega", "gamma"):
-            greek_metrics[m_key][g_key] = {
-                "r2": float(r2_score(mc_sub[g_key], pred_dict[g_key])),
-                "mae": float(mean_absolute_error(mc_sub[g_key], pred_dict[g_key])),
-                "rmse": float(np.sqrt(mean_squared_error(mc_sub[g_key], pred_dict[g_key]))),
-                "mc_mean_se": float(np.mean(mc_sub[f"{g_key}_se"])),
-            }
-
-    for g_key in ("delta", "vega", "gamma"):
-        ms = greek_metrics["silu"][g_key]
-        mr = greek_metrics["relu"][g_key]
-        print(
-            f"  {g_key.upper():5s} | SiLU: R²={ms['r2']:.6f}, MAE={ms['mae']:.6f} | "
-            f"ReLU: R²={mr['r2']:.6f}, MAE={mr['mae']:.6f} | (MC SE moyen={ms['mc_mean_se']:.6f})"
-        )
-
-    # Courbes 1D des Greeks vs Spot S (K=100, T=1.0, r=0.03, sigma=0.25)
-    spot_grid = np.linspace(60.0, 140.0, 81)
-    curve_params = np.column_stack(
-        [
-            spot_grid,
-            np.full_like(spot_grid, 100.0),
-            np.full_like(spot_grid, 1.0),
-            np.full_like(spot_grid, 0.03),
-            np.full_like(spot_grid, 0.25),
-        ]
+    first = {kind: make_job(kind, cfg.seeds[0], n_train) for kind in KINDS}
+    curves = {kind: compute_autograd_greeks(models[job], X_curve, device) for kind, job in first.items()}
+    y_pred = compute_autograd_greeks(main_model, test.X, device)["price"]
+    save_dir.mkdir(parents=True, exist_ok=True)
+    plots.plot_convergence({kind: results[job][1] for kind, job in first.items()}, save_dir / "convergence.png")
+    plots.plot_predictions_vs_real(
+        test.price, y_pred, df_test["MC_Std_Error"].to_numpy(), main_metrics, save_dir / "predictions_vs_real.png"
     )
-    mc_curve = monte_carlo_asian_call_gpu(
-        curve_params, n_paths=400_000, n_steps=N_STEPS, antithetic=True,
-        compute_greeks=True, gamma_rel_bump=0.01, chunk_size=81, device=device, seed=SEED + 88,
-    )
-    silu_curve = compute_autograd_greeks(model_silu, curve_params, device=device)
-    relu_curve = compute_autograd_greeks(model_relu, curve_params, device=device)
-
-    # 6. Benchmark honnête GPU vs GPU vs CPU
-    print("\n⚡ Exécution du benchmark honnête (10k / 100k / 1M options)...")
-    bench = run_honest_benchmark(model_silu, device=device, mc_paths_bench=10_000, n_steps=N_STEPS, seed=SEED)
-    print("\n" + "=" * 74)
-    print(f"🏆 BENCHMARK DE PERFORMANCE (MC = {bench['mc_paths_bench']:,} chemins antithétiques, M = {N_STEPS})")
-    print("=" * 74)
-    for n_str, b in bench["sizes"].items():
-        extrap_tag = " (extrap. linéaire)" if b["mc_cpu_extrapolated"] else " (mesuré)"
-        print(f"\n--- {int(n_str):,} options ---")
-        print(f"  NN GPU (pur, float32)    : {b['nn_gpu_pure_ms']:9.2f} ms ({b['nn_gpu_pure_ops_s']:>14,.0f} ops/s)")
-        print(f"  NN GPU (+ copie CPU)     : {b['nn_gpu_copy_ms']:9.2f} ms")
-        print(f"  MC GPU PyTorch (float32) : {b['mc_gpu_ms']:9.2f} ms ({b['mc_gpu_ops_s']:>14,.0f} ops/s) | SE MC={b['mc_gpu_mean_se']:.4f}€")
-        print(f"  MC CPU NumPy (float64)   : {b['mc_cpu_ms']:9.2f} ms{extrap_tag}")
-        print(f"  ⚡ Speedup NN GPU pur vs MC GPU  : ×{b['speedup_nn_pure_vs_mc_gpu']:,.1f}")
-        print(f"  ⚡ Speedup NN GPU+CPU vs MC GPU  : ×{b['speedup_nn_copy_vs_mc_gpu']:,.1f}")
-        print(f"  ⚡ Speedup NN GPU pur vs MC CPU  : ×{b['speedup_nn_pure_vs_mc_cpu']:,.1f}")
-
-    # 7. Génération et sauvegarde des 5 graphiques
-    save_dir = Path(save_dir)
-    plot_convergence(hist_silu, hist_relu, save_dir / "convergence.png")
-    plot_predictions_vs_real(y_test, greeks_test_silu["price"], bs_test, se_test, metrics_silu, save_dir / "predictions_vs_real.png")
-    plot_error_heatmap(X_test, y_test, greeks_test_silu["price"], save_dir / "error_heatmap.png")
-    plot_greeks_comparison(
-        spot_grid, mc_curve, silu_curve, relu_curve, mc_sub, silu_sub, greek_metrics,
-        save_dir / "greeks_autograd.png",
-    )
-    plot_benchmark(bench, save_dir / "benchmark.png")
+    plots.plot_error_heatmap(test.X, test.price, y_pred, save_dir / "error_heatmap.png")
+    plots.plot_greeks(spot, reference, curves, save_dir / "greeks_autograd.png")
+    plots.plot_learning_curve(learning_curve, save_dir / "learning_curve.png")
+    plots.plot_benchmark(bench, save_dir / "benchmark.png")
 
     summary: Dict[str, Any] = {
         "hardware": {"gpu": gpu_name, "torch_version": torch.__version__},
+        "config": {"quick": quick, "n_steps": N_STEPS, **asdict(cfg)},
         "dataset": {
-            "n_samples": int(len(df)),
-            "n_train": int(len(idx_train)),
-            "n_val": int(len(idx_val)),
-            "n_test": int(len(idx_test)),
-            "n_paths_mc": 100_000,
-            "n_steps": N_STEPS,
-            "mc_se_mean": float(df["MC_Std_Error"].mean()),
-            "mc_se_median": float(df["MC_Std_Error"].median()),
-            "mc_se_p95": float(df["MC_Std_Error"].quantile(0.95)),
-            "mc_se_max": float(df["MC_Std_Error"].max()),
-            "mean_asian_price": float(df["Asian_Call_Price"].mean()),
+            **meta,
+            "n_train": n_train,
+            "n_val": len(val.X),
+            "n_test": len(test.X),
+            "mean_price": float(df["Asian_Call_Price"].mean()),
             "mean_bs_price": float(df["BS_Call_Price"].mean()),
-            "mean_geom_price": float(df["Geom_Asian_Price"].mean()),
-            "mean_bs_minus_asian": float((df["BS_Call_Price"] - df["Asian_Call_Price"]).mean()),
+            "mean_price_se": float(df["MC_Std_Error"].mean()),
         },
-        "model": {
-            "hidden_sizes": [128, 128, 128],
-            "n_params": n_params,
-            "epochs": epochs,
-            "batch_size": batch_size,
-            "train_time_silu_s": hist_silu["train_time_s"],
-            "train_time_relu_s": hist_relu["train_time_s"],
-        },
-        "metrics_silu": metrics_silu,
-        "metrics_relu": metrics_relu,
-        "greeks_2000_test": greek_metrics,
+        "n_params": sum(p.numel() for p in main_model.parameters()),
+        "train_time_s": train_time,
+        "lambdas": {"delta": l_delta, "vega": l_vega, "grid": grid_scores},
+        "models": model_summary,
+        "greeks_reference_mean_se": {k: float(mc_greeks[f"{k}_se"].mean()) for k in ("delta", "vega", "gamma")},
+        "learning_curve": learning_curve,
         "benchmark": bench,
     }
-    with open(save_dir / "results_summary.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
-
-    print("\n✅ Pipeline terminé ! 5 graphiques et results_summary.json sauvegardés.")
+    (save_dir / "results_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
+    )
+    print_summary(summary)
     return summary
 
 
+def print_summary(summary: Dict[str, Any]) -> None:
+    """Affiche les résultats principaux."""
+    print(f"\n{'Modèle':<12}{'RMSE prix':>12}{'R² Delta':>12}{'R² Vega':>12}{'R² Gamma':>12}")
+    for kind, m in summary["models"].items():
+        g = m["greeks"]
+        print(
+            f"{kind:<12}{m['pricing']['rmse']['mean']:>12.4f}"
+            + "".join(f"{g[f'{k}_r2']['mean']:>12.6f}" for k in ("delta", "vega", "gamma"))
+        )
+    for name, c in summary["benchmark"]["comparisons"].items():
+        if c["speedup"] is None:
+            print(f"{name} : le Monte Carlo n'atteint pas la précision du réseau sur la grille testée")
+        else:
+            print(
+                f"{name} : ×{c['speedup']:,.0f} à précision égale ({c['n_paths']:,} chemins), "
+                f"rentable à partir de {c['break_even_options']:,} options"
+                if c["break_even_options"] is not None
+                else f"{name} : ×{c['speedup']:.2f} à précision égale, jamais rentable"
+            )
+
+
 if __name__ == "__main__":
-    run_full_pipeline()
+    parser = argparse.ArgumentParser(description="Deep pricing d'options asiatiques par differential learning.")
+    parser.add_argument("--quick", action="store_true", help="version réduite, quelques minutes sans GPU")
+    run_full_pipeline(quick=parser.parse_args().quick)

@@ -45,3 +45,14 @@ def test_deep_otm_gives_finite_values():
     out = monte_carlo_asian_call_gpu(p, n_paths=10_000, compute_greeks=True)
     assert all(np.isfinite(v).all() for v in out.values())
     assert out["price"][0] >= 0.0
+
+
+def test_control_variate_helps_with_few_paths():
+    """Le contrôle doit rester actif quand peu de trajectoires finissent dans la monnaie."""
+    p = sample_option_parameters(1_000, seed=6)
+    ref = monte_carlo_asian_call_gpu(p, n_paths=200_000, seed=60)["price"]
+    rmse = {
+        cv: np.sqrt(np.mean((monte_carlo_asian_call_gpu(p, n_paths=200, control_variate=cv, seed=6)["price"] - ref) ** 2))
+        for cv in (False, True)
+    }
+    assert rmse[True] < rmse[False] / 4

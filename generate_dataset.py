@@ -151,19 +151,20 @@ def geometric_asian_greeks_discrete(
 
 
 def _apply_control_variate(
-    x: torch.Tensor, control: torch.Tensor, control_mean: torch.Tensor, min_active: int = 100
+    x: torch.Tensor, control: torch.Tensor, control_mean: torch.Tensor, min_active: int = 20
 ) -> torch.Tensor:
     """
     Renvoie x - beta * (control - control_mean), avec un beta optimal par option (une option par ligne).
 
-    beta = 0 si le contrôle est non nul sur moins de `min_active` tirages ou s'il est constant :
-    beta serait alors trop mal estimé (options très en dehors de la monnaie).
+    beta = 1 si le contrôle est non nul sur moins de `min_active` tirages ou s'il est constant : beta serait
+    alors trop mal estimé (options très en dehors de la monnaie). Avec beta = 1, l'estimateur reste sans biais et
+    le prix reste supérieur au prix géométrique, car la moyenne arithmétique domine sur chaque trajectoire.
     """
     centered = control - control.mean(dim=1, keepdim=True)
     var = (centered * centered).mean(dim=1, keepdim=True)
     cov = (centered * (x - x.mean(dim=1, keepdim=True))).mean(dim=1, keepdim=True)
     usable = ((control != 0.0).sum(dim=1, keepdim=True) >= min_active) & (var > 0.0)
-    beta = torch.where(usable, cov / torch.where(usable, var, torch.ones_like(var)), torch.zeros_like(var))
+    beta = torch.where(usable, cov / torch.where(usable, var, torch.ones_like(var)), torch.ones_like(var))
     return x - beta * (control - control_mean)
 
 
