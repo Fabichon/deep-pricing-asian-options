@@ -31,12 +31,17 @@ def test_quick_pipeline_runs_on_cpu(tmp_path, monkeypatch):
             n_greek_options=20, n_greek_paths=500, n_ref_options=20, n_ref_paths=2_000, bench_sizes=(100,),
         ),
     )
-    pipeline.run_full_pipeline(dataset_path=tmp_path / "d.csv", save_dir=tmp_path, quick=True)
+    monkeypatch.chdir(tmp_path)
+    pipeline.run_full_pipeline(quick=True)
 
-    summary = json.loads((tmp_path / "results_summary.json").read_text(encoding="utf-8"))
-    assert set(summary["models"]) == {"relu", "silu", "silu_diff"}
+    # Le mode réduit ne doit jamais écraser les résultats publiés à la racine
+    assert not list(tmp_path.glob("*.png")) and not (tmp_path / "results_summary.json").exists()
+    out = tmp_path / "quick_results"
+
+    summary = json.loads((out / "results_summary.json").read_text(encoding="utf-8"))
+    assert set(summary["models"]) == {"relu", "silu", "silu_long", "silu_diff"}
     assert {(p["size"], p["kind"]) for p in summary["learning_curve"]} == {
-        (50, "silu"), (50, "silu_diff"), (140, "silu"), (140, "silu_diff")
+        (size, kind) for size in (50, 140) for kind in ("silu", "silu_long", "silu_diff")
     }
     for name in FIGURES:
-        assert (tmp_path / f"{name}.png").exists(), name
+        assert (out / f"{name}.png").exists(), name

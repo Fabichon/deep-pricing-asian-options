@@ -14,8 +14,9 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-COLORS = {"silu": "#257de0", "relu": "#f47230", "silu_diff": "#00b894"}
-LABELS = {"relu": "ReLU (prix)", "silu": "SiLU (prix)", "silu_diff": "SiLU différentiel (prix + Greeks)"}
+ANALYTIC = "#6a4ce2"
+COLORS = {"silu": "#257de0", "silu_long": "#257de0", "relu": "#f47230", "silu_diff": "#00b894"}
+LABELS = {"relu": "ReLU (prix)", "silu": "SiLU (prix)", "silu_long": "SiLU (prix), 2× plus long", "silu_diff": "SiLU différentiel (prix + Greeks)"}
 INK, MUTED = "#191919", "#666666"
 GREEKS = (("delta", "Delta"), ("vega", "Vega"), ("gamma", "Gamma"))
 
@@ -141,11 +142,11 @@ def plot_learning_curve(points: List[Dict[str, Any]], path: Path) -> None:
     panels = (("rmse_price", "Prix (€)"), ("rmse_delta", "Delta"), ("rmse_vega", "Vega"), ("rmse_gamma", "Gamma (jamais appris)"))
     fig, axes = plt.subplots(1, 4, figsize=(17, 4.6), layout="constrained")
     for ax, (key, name) in zip(axes, panels):
-        for kind in ("silu", "silu_diff"):
+        for kind, style in (("silu", "o:"), ("silu_long", "s-"), ("silu_diff", "o-")):
             g = df[df["kind"] == kind].groupby("size")[key]
             mean = g.mean()
             ax.fill_between(mean.index, g.min(), g.max(), color=COLORS[kind], alpha=0.18, linewidth=0)
-            ax.plot(mean.index, mean, "o-", color=COLORS[kind], markersize=7, label=LABELS[kind])
+            ax.plot(mean.index, mean, style, color=COLORS[kind], markersize=7, label=LABELS[kind])
         ax.set(xscale="log", yscale="log", xlabel="Options d'entraînement")
         ax.set_title(name)
         sizes = sorted(df["size"].unique())
@@ -156,13 +157,13 @@ def plot_learning_curve(points: List[Dict[str, Any]], path: Path) -> None:
         ax.yaxis.set_minor_formatter(NullFormatter())
     axes[0].set_ylabel("RMSE sur le test (log)")
     handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="outside upper center", ncols=2)
+    fig.legend(handles, labels, loc="outside upper center", ncols=3)
     _save(fig, path)
 
 
 def plot_benchmark(bench: Dict[str, Any], path: Path) -> None:
-    """Précision du Monte Carlo selon le nombre de chemins, puis temps de calcul à précision égale."""
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5), layout="constrained")
+    """Précision du Monte Carlo selon le nombre de chemins, puis temps de calcul des trois méthodes."""
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.6), layout="constrained")
     price = bench["comparisons"]["price"]
     for curve, style, label in (
         (price["curve_without_control"], ":", "Monte Carlo antithétique"),
@@ -171,6 +172,7 @@ def plot_benchmark(bench: Dict[str, Any], path: Path) -> None:
         axes[0].plot([c["n_paths"] for c in curve], [c["price"] for c in curve], style, color=INK, marker="o",
                      markersize=6, label=label)
     axes[0].axhline(bench["nn_rmse"]["price"], color=COLORS["silu_diff"], label=LABELS["silu_diff"])
+    axes[0].axhline(bench["analytic_rmse"]["price"], color=ANALYTIC, linestyle="--", label="Approximation analytique")
     axes[0].set(xscale="log", yscale="log", xlabel="Chemins par option", ylabel="RMSE du prix (€, log)")
     axes[0].set_title("Combien de chemins pour égaler le réseau ?")
     axes[0].legend(loc="upper right")
@@ -179,6 +181,7 @@ def plot_benchmark(bench: Dict[str, Any], path: Path) -> None:
     for key, name in (("price", "Prix seul"), ("price_and_greeks", "Prix + Greeks")):
         entry = bench["comparisons"][key]
         rows.append((f"{name}\nréseau", entry["nn_us_per_option"], COLORS["silu_diff"], ""))
+        rows.append((f"{name}\nanalytique", entry["analytic_us_per_option"], ANALYTIC, ""))
         if entry["mc_us_per_option"] is not None:
             speedup = f"  (×{entry['speedup']:,.0f})".replace(",", " ")
             rows.append((f"{name}\nMonte Carlo", entry["mc_us_per_option"], INK, speedup))
@@ -192,5 +195,5 @@ def plot_benchmark(bench: Dict[str, Any], path: Path) -> None:
     axes[1].set_xlim(min(values) / 3, max(values) * 60)
     axes[1].grid(axis="y", visible=False)
     axes[1].set_xlabel("Temps par option (µs, log)")
-    axes[1].set_title("Temps de calcul à précision égale")
+    axes[1].set_title("Temps par option (Monte Carlo : à la précision du réseau)")
     _save(fig, path)

@@ -99,7 +99,7 @@ def geometric_asian_call_discrete(
     n_steps: int = 50,
 ) -> np.ndarray:
     """
-    Formule fermée exacte du Call Asiatique géométrique à moyenne discrète (Kemna-Vorst / Turnbull-Wakeman).
+    Formule fermée exacte du Call Asiatique géométrique à moyenne discrète (Kemna & Vorst, 1990).
     Borne inférieure théorique stricte du Call Asiatique arithmétique (inégalité AM-GM).
     """
     S = np.asarray(S, dtype=np.float64)
@@ -367,7 +367,7 @@ def monte_carlo_asian_call_cpu_numpy(
 ) -> np.ndarray:
     """
     Pricing Monte Carlo CPU vectorisé en NumPy (float64) avec variables antithétiques.
-    Utilisé comme baseline CPU pour le benchmark de performance.
+    Implémentation indépendante, utilisée par les tests pour recouper le moteur GPU.
     """
     params_arr = np.asarray(params, dtype=np.float64)
     n_options = params_arr.shape[0]

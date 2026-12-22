@@ -3,13 +3,14 @@ Deep pricing d'options asiatiques par differential learning
 ============================================================
 Call asiatique arithmétique à moyenne discrète (50 constatations), sans formule fermée.
 
-Trois réseaux de même architecture sont comparés :
+Quatre entraînements de même architecture sont comparés :
   - `relu`      : apprend le prix, activation ReLU (baseline) ;
   - `silu`      : apprend le prix, activation lisse et pénalité de non-arbitrage ;
+  - `silu_long` : comme `silu`, avec deux fois plus de mises à jour (même temps de calcul que `silu_diff`) ;
   - `silu_diff` : même réseau, apprend le prix, Delta et Vega (differential learning).
 
 Le pipeline mesure la précision du prix et des Greeks, l'effet de la taille du jeu d'entraînement, et la vitesse
-contre un Monte Carlo avec variable de contrôle, à précision égale.
+contre un Monte Carlo avec variable de contrôle, à précision égale, et contre une approximation analytique.
 """
 
 from __future__ import annotations
@@ -43,7 +44,9 @@ SEED = 42
 N_STEPS = 50
 DATASET_PATH = Path("asian_options_dataset.csv")
 QUICK_DATASET_PATH = Path("asian_options_dataset_quick.csv")
-KINDS = ("relu", "silu", "silu_diff")
+QUICK_DIR = Path("quick_results")
+KINDS = ("relu", "silu", "silu_long", "silu_diff")
+CURVE_KINDS = ("silu", "silu_long", "silu_diff")
 LABEL_COLUMNS = ["Asian_Call_Price", "MC_Std_Error", "BS_Call_Price", "Geom_Asian_Price", "MC_Delta", "MC_Vega", "MC_Gamma"]
 
 
@@ -180,14 +183,18 @@ def select_lambdas(
     for job, (_, hist) in zip(jobs, run_jobs(jobs, train, val)):
         errors = {"price": hist["best_val_mse_norm"], **hist["val_greeks_norm"]}
         scores.append(
-            {"lambda_delta": job.lambda_delta, "lambda_vega": job.lambda_vega, **errors, "total": sum(errors.values())}
+            {
+                "lambda_delta": job.lambda_delta, "lambda_vega": job.lambda_vega, **errors,
+                "total": sum(errors.values()), "train_time_s": hist["train_time_s"],
+            }
         )
     best = min(scores, key=lambda s: s["total"])
     return (best["lambda_delta"], best["lambda_vega"]), scores
 
 
 def _mean_std(rows: List[Dict[str, float]]) -> Dict[str, Dict[str, float]]:
-    return {k: {"mean": float(np.mean([r[k] for r in rows])), "std": float(np.std([r[k] for r in rows]))} for k in rows[0]}
+    """Moyenne et écart-type (non biaisé) sur les graines."""
+    return {k: {"mean": float(np.mean([r[k] for r in rows])), "std": float(np.std([r[k] for r in rows], ddof=min(1, len(rows) - 1)))} for k in rows[0]}
 
 
 def _greek_metrics(reference: Dict[str, np.ndarray], predicted: Dict[str, np.ndarray]) -> Dict[str, float]:
@@ -209,12 +216,15 @@ def _load_or_generate(path: Path, cfg: PipelineConfig) -> Tuple[pd.DataFrame, Di
 
 
 def run_full_pipeline(
-    dataset_path: Path | None = None, save_dir: Path = Path("."), quick: bool = False
+    dataset_path: Path | None = None, save_dir: Path | None = None, quick: bool = False
 ) -> Dict[str, Any]:
-    """Exécute toute l'étude, écrit les six graphiques et `results_summary.json`, et renvoie le résumé."""
+    """
+    Exécute toute l'étude, écrit les six graphiques et `results_summary.json`, et renvoie le résumé.
+    Par défaut, le mode réduit écrit dans `quick_results/` pour ne pas écraser les résultats publiés.
+    """
     cfg = QUICK if quick else FULL
     dataset_path = Path(dataset_path or (QUICK_DATASET_PATH if quick else DATASET_PATH))
-    save_dir = Path(save_dir)
+    save_dir = Path(save_dir or (QUICK_DIR if quick else "."))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(f"PyTorch {torch.__version__} sur {gpu_name}, mode {'réduit' if quick else 'complet'}")
@@ -232,10 +242,11 @@ def run_full_pipeline(
     (l_delta, l_vega), grid_scores = select_lambdas(train, val, cfg.lambda_grid, cfg.n_updates)
     print(f"Retenus : lambda_delta = {l_delta}, lambda_vega = {l_vega}")
 
-    # 3. Entraînements : trois modèles sur toutes les données, puis courbe d'apprentissage
+    # 3. Entraînements : quatre variantes sur toutes les données, puis courbe d'apprentissage
     def make_job(kind: str, seed: int, size: int) -> TrainingJob:
         weights = (l_delta, l_vega) if kind == "silu_diff" else (0.0, 0.0)
-        return TrainingJob(kind, seed, size, cfg.n_updates, *weights)
+        n_updates = 2 * cfg.n_updates if kind == "silu_long" else cfg.n_updates
+        return TrainingJob("silu" if kind == "silu_long" else kind, seed, size, n_updates, *weights)
 
     print("\nEntraînements")
     main_job = make_job("silu_diff", cfg.seeds[0], n_train)
@@ -243,7 +254,7 @@ def run_full_pipeline(
     results = {main_job: run_job(main_job, train, val, device)}
     curve_sizes = sorted({min(size, n_train) for size in cfg.curve_sizes} | {n_train})
     jobs = [make_job(kind, seed, n_train) for kind in KINDS for seed in cfg.seeds]
-    jobs += [make_job(kind, seed, size) for size in curve_sizes[:-1] for kind in ("silu", "silu_diff") for seed in cfg.seeds]
+    jobs += [make_job(kind, seed, size) for size in curve_sizes[:-1] for kind in CURVE_KINDS for seed in cfg.seeds]
     jobs = [job for job in jobs if job != main_job]
     results.update(zip(jobs, run_jobs(jobs, train, val)))
     models = {job: restore_model(job, state, train, device) for job, (state, _) in results.items()}
@@ -265,13 +276,16 @@ def run_full_pipeline(
             greeks.append(_greek_metrics(mc_greeks, compute_autograd_greeks(models[job], X_greeks, device)))
             if job == main_job:
                 main_metrics = metrics
-        model_summary[kind] = {"pricing": _mean_std(pricing), "greeks": _mean_std(greeks)}
+        val_mse = [results[make_job(kind, seed, n_train)][1]["best_val_mse_norm"] for seed in cfg.seeds]
+        model_summary[kind] = {
+            "pricing": _mean_std(pricing), "greeks": _mean_std(greeks), "val_price_mse_norm": float(np.mean(val_mse))
+        }
 
     # 5. Courbe d'apprentissage, sur tout le jeu de test
     gamma_test = df_test["MC_Gamma"].to_numpy()
     learning_curve = []
     for size in curve_sizes:
-        for kind in ("silu", "silu_diff"):
+        for kind in CURVE_KINDS:
             for seed in cfg.seeds:
                 out = compute_autograd_greeks(models[make_job(kind, seed, size)], test.X, device)
                 truth = {"price": test.price, "delta": test.delta, "vega": test.vega, "gamma": gamma_test}
@@ -283,7 +297,8 @@ def run_full_pipeline(
     main_model = models[main_job]
     train_time = results[main_job][1]["train_time_s"]
     bench = run_benchmark(
-        main_model, test.X, fixed_cost_s=meta["elapsed_s"] + train_time, device=device,
+        main_model, test.X, fixed_cost_s=meta["elapsed_s"] + train_time,
+        search_cost_s=sum(g["train_time_s"] for g in grid_scores), device=device,
         n_ref_options=cfg.n_ref_options, n_ref_paths=cfg.n_ref_paths, sizes=cfg.bench_sizes, seed=SEED,
     )
 
@@ -297,11 +312,12 @@ def run_full_pipeline(
     curves = {kind: compute_autograd_greeks(models[job], X_curve, device) for kind, job in first.items()}
     y_pred = compute_autograd_greeks(main_model, test.X, device)["price"]
     save_dir.mkdir(parents=True, exist_ok=True)
-    plots.plot_convergence({kind: results[job][1] for kind, job in first.items()}, save_dir / "convergence.png")
+    plots.plot_convergence({kind: results[first[kind]][1] for kind in ("relu", "silu", "silu_diff")}, save_dir / "convergence.png")
     plots.plot_predictions_vs_real(
         test.price, y_pred, df_test["MC_Std_Error"].to_numpy(), main_metrics, save_dir / "predictions_vs_real.png"
     )
     plots.plot_error_heatmap(test.X, test.price, y_pred, save_dir / "error_heatmap.png")
+    curves.pop("silu")  # la version longue est la meilleure des deux baselines SiLU
     plots.plot_greeks(spot, reference, curves, save_dir / "greeks_autograd.png")
     plots.plot_learning_curve(learning_curve, save_dir / "learning_curve.png")
     plots.plot_benchmark(bench, save_dir / "benchmark.png")
@@ -342,6 +358,7 @@ def print_summary(summary: Dict[str, Any]) -> None:
             f"{kind:<12}{m['pricing']['rmse']['mean']:>12.4f}"
             + "".join(f"{g[f'{k}_r2']['mean']:>12.6f}" for k in ("delta", "vega", "gamma"))
         )
+    print(f"{'analytique':<12}{summary['benchmark']['analytic_rmse']['price']:>12.4f}")
     for name, c in summary["benchmark"]["comparisons"].items():
         if c["speedup"] is None:
             print(f"{name} : le Monte Carlo n'atteint pas la précision du réseau sur la grille testée")

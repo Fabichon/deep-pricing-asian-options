@@ -49,6 +49,18 @@ def test_unreachable_target_returns_none(reference):
 def test_run_benchmark_is_json_serialisable():
     model = AsianPricingNet(np.full(5, 1.0), np.full(5, 50.0), 15.0, 20.0).to(DEVICE)
     X = sample_option_parameters(32, seed=4)
-    out = run_benchmark(model, X, 10.0, DEVICE, n_ref_options=32, n_ref_paths=2_000, sizes=(100,))
+    out = run_benchmark(model, X, 10.0, 40.0, DEVICE, n_ref_options=32, n_ref_paths=2_000, sizes=(100,))
     json.dumps(out, allow_nan=False)
-    assert set(out["comparisons"]) == {"price", "price_and_greeks"}
+    for entry in out["comparisons"].values():
+        assert {"nn_us_per_option", "analytic_us_per_option", "break_even_with_search"} <= set(entry)
+    assert set(out["analytic_rmse"]) == {"price", "delta", "vega"}
+
+
+def test_curve_pools_errors_over_seeds(reference):
+    p, ref = reference
+    single = [
+        find_equivalent_paths(p, ref, {"price": 0.1}, DEVICE, path_grid=(1_000,), seeds=(s,))["curve"][0]["price"]
+        for s in (1, 2)
+    ]
+    pooled = find_equivalent_paths(p, ref, {"price": 0.1}, DEVICE, path_grid=(1_000,), seeds=(1, 2))["curve"][0]["price"]
+    assert pooled == pytest.approx(np.sqrt(np.mean(np.square(single))))
