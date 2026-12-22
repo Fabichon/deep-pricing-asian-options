@@ -1,0 +1,47 @@
+"""Tests de la variable de contrôle géométrique (prix et Greeks)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from generate_dataset import (
+    geometric_asian_call_discrete,
+    geometric_asian_greeks_discrete,
+    monte_carlo_asian_call_gpu,
+    sample_option_parameters,
+)
+
+
+def test_geometric_greeks_match_finite_differences():
+    p = sample_option_parameters(200, seed=3)
+    g = geometric_asian_greeks_discrete(*p.T, n_steps=50)
+    for key, col, h in (("delta", 0, 1e-3), ("vega", 4, 1e-5)):
+        up, dn = p.copy(), p.copy()
+        up[:, col] += h
+        dn[:, col] -= h
+        fd = (geometric_asian_call_discrete(*up.T) - geometric_asian_call_discrete(*dn.T)) / (2 * h)
+        np.testing.assert_allclose(g[key], fd, atol=1e-4)
+
+
+def test_control_variate_is_unbiased():
+    p = sample_option_parameters(64, seed=5)
+    common = dict(n_paths=400_000, compute_greeks=True, chunk_size=32)
+    a = monte_carlo_asian_call_gpu(p, control_variate=False, seed=1, **common)
+    b = monte_carlo_asian_call_gpu(p, control_variate=True, seed=2, **common)
+    for k, tol in (("price", 2e-3), ("delta", 2e-4), ("vega", 2e-2), ("gamma", 5e-5)):
+        se = np.hypot(a[f"{k}_se"], b[f"{k}_se"])
+        assert np.all(np.abs(a[k] - b[k]) <= 5 * se + tol), k
+
+
+def test_control_variate_divides_price_se_by_three():
+    p = sample_option_parameters(256, seed=8)
+    raw = monte_carlo_asian_call_gpu(p, n_paths=20_000, control_variate=False, seed=8)
+    cv = monte_carlo_asian_call_gpu(p, n_paths=20_000, control_variate=True, seed=8)
+    assert cv["price_se"].mean() < raw["price_se"].mean() / 3
+
+
+def test_deep_otm_gives_finite_values():
+    p = np.array([[50.0, 150.0, 0.1, 0.01, 0.10]])
+    out = monte_carlo_asian_call_gpu(p, n_paths=10_000, compute_greeks=True)
+    assert all(np.isfinite(v).all() for v in out.values())
+    assert out["price"][0] >= 0.0

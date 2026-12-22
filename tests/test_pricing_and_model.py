@@ -16,7 +16,8 @@ from generate_dataset import (
 )
 
 
-def test_asian_m1_matches_black_scholes_price_and_greeks():
+@pytest.mark.parametrize("control_variate", [False, True])
+def test_asian_m1_matches_black_scholes_price_and_greeks(control_variate):
     """Pour M=1 date d'observation (t_1 = T), le Call Asiatique est identique au Call Européen BS."""
     params = np.array(
         [
@@ -38,6 +39,7 @@ def test_asian_m1_matches_black_scholes_price_and_greeks():
         gamma_rel_bump=0.01,
         chunk_size=16,
         seed=123,
+        control_variate=control_variate,
     )
 
     np.testing.assert_allclose(mc["price"], bs_price, atol=0.05, rtol=5e-3)
@@ -50,10 +52,10 @@ def test_antithetic_reduces_standard_error():
     """Les variables antithétiques doivent réduire l'erreur standard MC à nombre de trajectoires égal."""
     params = sample_option_parameters(n_samples=64, seed=7)
     mc_crude = monte_carlo_asian_call_gpu(
-        params=params, n_paths=40_000, n_steps=50, antithetic=False, seed=7
+        params=params, n_paths=40_000, n_steps=50, antithetic=False, control_variate=False, seed=7
     )
     mc_anti = monte_carlo_asian_call_gpu(
-        params=params, n_paths=40_000, n_steps=50, antithetic=True, seed=7
+        params=params, n_paths=40_000, n_steps=50, antithetic=True, control_variate=False, seed=7
     )
     assert mc_anti["price_se"].mean() < 0.70 * mc_crude["price_se"].mean()
 

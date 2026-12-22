@@ -39,6 +39,7 @@ wheels/
 *.pkl
 *.pickle
 *.npz
+*.meta.json
 
 # Images (sauf graphiques de documentation)
 *.png

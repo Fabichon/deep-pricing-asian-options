@@ -8,6 +8,7 @@ analytiques BS/Géométrique + Greeks pathwise Delta/Vega et Gamma CRN mixte).
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -117,6 +118,55 @@ def geometric_asian_call_discrete(
     return np.exp(-r * T) * (S * np.exp(mu_g * T) * norm.cdf(d1) - K * norm.cdf(d2))
 
 
+def geometric_asian_greeks_discrete(
+    S: np.ndarray,
+    K: np.ndarray,
+    T: np.ndarray,
+    r: np.ndarray,
+    sigma: np.ndarray,
+    n_steps: int = 50,
+) -> Dict[str, np.ndarray]:
+    """
+    Prix, Delta et Vega exacts du Call Asiatique géométrique discret.
+    Ce sont les espérances connues de la variable de contrôle du Monte Carlo.
+    """
+    S, K, T, r, sigma = (np.asarray(v, dtype=np.float64) for v in (S, K, T, r, sigma))
+
+    m = float(n_steps)
+    a = (m + 1.0) / (2.0 * m)
+    c = np.sqrt((m + 1.0) * (2.0 * m + 1.0) / (6.0 * m * m))
+    sigma_g = c * sigma
+    mu_g = (r - 0.5 * sigma**2) * a + 0.5 * sigma_g**2
+
+    sqrt_t = np.sqrt(T)
+    vol_sqrt_t = np.maximum(sigma_g * sqrt_t, 1e-12)
+    d1 = (np.log(S / K) + (mu_g + 0.5 * sigma_g**2) * T) / vol_sqrt_t
+    forward = S * np.exp(mu_g * T)
+    dmu_dsigma = c**2 * sigma - a * sigma
+    return {
+        "price": geometric_asian_call_discrete(S, K, T, r, sigma, n_steps=n_steps),
+        "delta": np.exp((mu_g - r) * T) * norm.cdf(d1),
+        "vega": np.exp(-r * T) * forward * (norm.pdf(d1) * sqrt_t * c + T * dmu_dsigma * norm.cdf(d1)),
+    }
+
+
+def _apply_control_variate(
+    x: torch.Tensor, control: torch.Tensor, control_mean: torch.Tensor, min_active: int = 100
+) -> torch.Tensor:
+    """
+    Renvoie x - beta * (control - control_mean), avec un beta optimal par option (une option par ligne).
+
+    beta = 0 si le contrôle est non nul sur moins de `min_active` tirages ou s'il est constant :
+    beta serait alors trop mal estimé (options très en dehors de la monnaie).
+    """
+    centered = control - control.mean(dim=1, keepdim=True)
+    var = (centered * centered).mean(dim=1, keepdim=True)
+    cov = (centered * (x - x.mean(dim=1, keepdim=True))).mean(dim=1, keepdim=True)
+    usable = ((control != 0.0).sum(dim=1, keepdim=True) >= min_active) & (var > 0.0)
+    beta = torch.where(usable, cov / torch.where(usable, var, torch.ones_like(var)), torch.zeros_like(var))
+    return x - beta * (control - control_mean)
+
+
 def sample_option_parameters(
     n_samples: int,
     seed: int = 42,
@@ -143,6 +193,7 @@ def monte_carlo_asian_call_gpu(
     chunk_size: int = 500,
     device: Optional[torch.device] = None,
     seed: int = 42,
+    control_variate: bool = True,
 ) -> Dict[str, np.ndarray]:
     """
     Pricing Monte Carlo vectorisé sur GPU (PyTorch) d'un Call Asiatique arithmétique discret.
@@ -150,6 +201,7 @@ def monte_carlo_asian_call_gpu(
     Utilise :
       - Simulation exacte log-Euler du mouvement brownien géométrique (float32 sur GPU)
       - Variables antithétiques (Z, -Z) pour réduire la variance
+      - Variable de contrôle géométrique (Kemna & Vorst) sur le prix et chaque Greek
       - Accumulation float64 des prix, erreurs standard et Greeks
       - Dérivées Pathwise exactes pour Delta et Vega (Broadie & Glasserman)
       - Estimateur mixte Pathwise + Différences finies centrées CRN pour Gamma
@@ -165,6 +217,7 @@ def monte_carlo_asian_call_gpu(
     chunk_size : nombre d'options traitées simultanément en VRAM
     device : torch.device cible (CUDA par défaut si disponible)
     seed : graine aléatoire reproductible
+    control_variate : corrige chaque estimateur avec son équivalent géométrique, d'espérance connue
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -185,22 +238,25 @@ def monte_carlo_asian_call_gpu(
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
-    prices = np.empty(n_options, dtype=np.float64)
-    price_se = np.empty(n_options, dtype=np.float64)
-
+    keys = ("price", "delta", "vega", "gamma") if compute_greeks else ("price",)
     result: Dict[str, np.ndarray] = {
-        "price": prices,
-        "price_se": price_se,
+        name: np.empty(n_options, dtype=np.float64) for key in keys for name in (key, f"{key}_se")
     }
-    if compute_greeks:
-        deltas = np.empty(n_options, dtype=np.float64)
-        delta_se = np.empty(n_options, dtype=np.float64)
-        vegas = np.empty(n_options, dtype=np.float64)
-        vega_se = np.empty(n_options, dtype=np.float64)
-        gammas = np.empty(n_options, dtype=np.float64)
-        gamma_se = np.empty(n_options, dtype=np.float64)
 
     inv_m = 1.0 / float(n_steps)
+    mean_time_factor = (n_steps + 1.0) / (2.0 * n_steps)  # moyenne des t_j rapportée à T
+
+    if control_variate:
+        S_all, K_all, T_all, r_all, sigma_all = params_arr.T
+        geom = geometric_asian_greeks_discrete(S_all, K_all, T_all, r_all, sigma_all, n_steps=n_steps)
+        # Le Gamma simulé est une différence finie : son contrôle a pour espérance la même différence finie
+        up, down = (
+            geometric_asian_greeks_discrete(
+                S_all * (1.0 + bump), K_all, T_all, r_all, sigma_all, n_steps=n_steps
+            )["delta"]
+            for bump in (gamma_rel_bump, -gamma_rel_bump)
+        )
+        geom["gamma"] = (up - down) / (2.0 * gamma_rel_bump * S_all)
 
     for start in range(0, n_options, chunk_size):
         end = min(start + chunk_size, n_options)
@@ -226,8 +282,11 @@ def monte_carlo_asian_call_gpu(
             S_neg = S0.expand(bsz, n_sim).clone()
             sum_neg = torch.zeros((bsz, n_sim), dtype=torch.float32, device=device)
 
-        if compute_greeks:
+        if compute_greeks or control_variate:
             W_cum = torch.zeros((bsz, n_sim), dtype=torch.float32, device=device)
+        if control_variate:
+            W_sum = torch.zeros((bsz, n_sim), dtype=torch.float32, device=device)
+        if compute_greeks:
             dsum_dsigma_pos = torch.zeros((bsz, n_sim), dtype=torch.float32, device=device)
             if antithetic:
                 dsum_dsigma_neg = torch.zeros((bsz, n_sim), dtype=torch.float32, device=device)
@@ -242,83 +301,58 @@ def monte_carlo_asian_call_gpu(
                 S_neg.mul_(torch.exp(drift - dz))
                 sum_neg.add_(S_neg)
 
-            if compute_greeks:
+            if compute_greeks or control_variate:
                 W_cum.add_(sqrt_dt * z)
+            if control_variate:
+                W_sum.add_(W_cum)
+            if compute_greeks:
                 t_j = dt * float(step)
                 sigma_tj = sigma * t_j
                 dsum_dsigma_pos.add_(S_pos * (W_cum - sigma_tj))
                 if antithetic:
                     dsum_dsigma_neg.add_(S_neg * (-W_cum - sigma_tj))
 
-        avg_pos = sum_pos * inv_m
-        payoff_pos = torch.clamp(avg_pos - K, min=0.0) * discount
-
+        # Un couple (moyenne arithmétique, d(moyenne)/d(sigma), moyenne de W) par trajectoire et son antithétique
+        sides = [(sum_pos * inv_m, dsum_dsigma_pos * inv_m if compute_greeks else None, 1.0)]
         if antithetic:
-            avg_neg = sum_neg * inv_m
-            payoff_neg = torch.clamp(avg_neg - K, min=0.0) * discount
-            pair_payoff = 0.5 * (payoff_pos + payoff_neg)
-        else:
-            pair_payoff = payoff_pos
+            sides.append((sum_neg * inv_m, dsum_dsigma_neg * inv_m if compute_greeks else None, -1.0))
 
-        # Moments en float64 pour précision statistique exacte
-        pair_payoff_f64 = pair_payoff.to(torch.float64)
-        mean_p = pair_payoff_f64.mean(dim=1)
-        std_p = pair_payoff_f64.std(dim=1, unbiased=True)
-        prices[start:end] = mean_p.cpu().numpy()
-        price_se[start:end] = (std_p / np.sqrt(n_sim)).cpu().numpy()
+        def estimators(avg: torch.Tensor, davg_dsigma: Optional[torch.Tensor]) -> Dict[str, torch.Tensor]:
+            """Prix et Greeks actualisés par trajectoire pour une moyenne donnée (arithmétique ou géométrique)."""
+            out = {"price": torch.clamp(avg - K, min=0.0) * discount}
+            if compute_greeks:
+                in_money = (avg > K).to(torch.float32)
+                davg_dS = avg / S0
+                out["delta"] = discount * in_money * davg_dS
+                out["vega"] = discount * in_money * davg_dsigma
+                # Gamma mixte Pathwise + CRN centré : S_bar(S0 +- h) = (1 +- eps) * S_bar(S0)
+                in_window = ((1.0 + gamma_rel_bump) * avg > K).to(torch.float32) - (
+                    (1.0 - gamma_rel_bump) * avg > K
+                ).to(torch.float32)
+                out["gamma"] = discount * in_window * davg_dS / (2.0 * gamma_rel_bump * S0)
+            return out
 
-        if compute_greeks:
-            inv_S0 = 1.0 / S0
-            ind_pos = (avg_pos > K).to(torch.float32)
-            delta_pos = discount * ind_pos * (avg_pos * inv_S0)
-            vega_pos = discount * ind_pos * (dsum_dsigma_pos * inv_m)
+        # Moyenne par paire antithétique, en float64 pour la précision statistique
+        arith: Dict[str, torch.Tensor] = {}
+        control: Dict[str, torch.Tensor] = {}
+        weight = 1.0 / len(sides)
+        for avg, davg_dsigma, sign in sides:
+            for key, val in estimators(avg, davg_dsigma).items():
+                arith[key] = arith.get(key, 0.0) + weight * val.to(torch.float64)
+            if control_variate:
+                mean_w = sign * inv_m * W_sum
+                mean_t = T * mean_time_factor
+                geo_avg = S0 * torch.exp((r - 0.5 * sigma * sigma) * mean_t + sigma * mean_w)
+                for key, val in estimators(geo_avg, geo_avg * (mean_w - sigma * mean_t)).items():
+                    control[key] = control.get(key, 0.0) + weight * val.to(torch.float64)
 
-            # Gamma mixte Pathwise + CRN centré : S_bar(S0 +- h) = (1 +- eps) * S_bar(S0)
-            h = gamma_rel_bump * S0
-            ind_pos_up = ((1.0 + gamma_rel_bump) * avg_pos > K).to(torch.float32)
-            ind_pos_dn = ((1.0 - gamma_rel_bump) * avg_pos > K).to(torch.float32)
-            gamma_pos = discount * (ind_pos_up - ind_pos_dn) * (avg_pos * inv_S0) / (2.0 * h)
+        for key, x in arith.items():
+            if control_variate:
+                c_mean = torch.as_tensor(geom[key][start:end], dtype=torch.float64, device=device).unsqueeze(1)
+                x = _apply_control_variate(x, control[key], c_mean)
+            result[key][start:end] = x.mean(dim=1).cpu().numpy()
+            result[f"{key}_se"][start:end] = (x.std(dim=1, unbiased=True) / np.sqrt(n_sim)).cpu().numpy()
 
-            if antithetic:
-                ind_neg = (avg_neg > K).to(torch.float32)
-                delta_neg = discount * ind_neg * (avg_neg * inv_S0)
-                vega_neg = discount * ind_neg * (dsum_dsigma_neg * inv_m)
-
-                ind_neg_up = ((1.0 + gamma_rel_bump) * avg_neg > K).to(torch.float32)
-                ind_neg_dn = ((1.0 - gamma_rel_bump) * avg_neg > K).to(torch.float32)
-                gamma_neg = discount * (ind_neg_up - ind_neg_dn) * (avg_neg * inv_S0) / (2.0 * h)
-
-                pair_delta = 0.5 * (delta_pos + delta_neg)
-                pair_vega = 0.5 * (vega_pos + vega_neg)
-                pair_gamma = 0.5 * (gamma_pos + gamma_neg)
-            else:
-                pair_delta = delta_pos
-                pair_vega = vega_pos
-                pair_gamma = gamma_pos
-
-            pd_f64 = pair_delta.to(torch.float64)
-            pv_f64 = pair_vega.to(torch.float64)
-            pg_f64 = pair_gamma.to(torch.float64)
-            inv_sqrt_n = 1.0 / np.sqrt(n_sim)
-
-            deltas[start:end] = pd_f64.mean(dim=1).cpu().numpy()
-            delta_se[start:end] = (pd_f64.std(dim=1, unbiased=True) * inv_sqrt_n).cpu().numpy()
-            vegas[start:end] = pv_f64.mean(dim=1).cpu().numpy()
-            vega_se[start:end] = (pv_f64.std(dim=1, unbiased=True) * inv_sqrt_n).cpu().numpy()
-            gammas[start:end] = pg_f64.mean(dim=1).cpu().numpy()
-            gamma_se[start:end] = (pg_f64.std(dim=1, unbiased=True) * inv_sqrt_n).cpu().numpy()
-
-    if compute_greeks:
-        result.update(
-            {
-                "delta": deltas,
-                "delta_se": delta_se,
-                "vega": vegas,
-                "vega_se": vega_se,
-                "gamma": gammas,
-                "gamma_se": gamma_se,
-            }
-        )
     return result
 
 
@@ -444,6 +478,15 @@ def generate_dataset(
 
     output_path = Path(output_path)
     df.to_csv(output_path, index=False)
+    meta = {
+        "elapsed_s": elapsed,
+        "n_samples": n_samples,
+        "n_paths": n_paths,
+        "n_steps": n_steps,
+        "seed": seed,
+        "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
+    }
+    output_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(f"\n✅ Dataset généré en {elapsed:.2f} s ({n_samples / elapsed:,.0f} options/s)")
     print(f"   Fichier sauvegardé : {output_path.resolve()} ({output_path.stat().st_size / 1e6:.2f} Mo)")
