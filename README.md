@@ -159,7 +159,8 @@ Les tests vérifient notamment que l'option à une seule date redonne Black-Scho
 
 - Apprendre seulement l'écart avec le prix géométrique, pour garantir la borne inférieure par construction.
 - Labels à une seule trajectoire, le vrai régime de Huge & Savine, pour réduire le coût des données.
-- Volatilité stochastique (Heston) et options à barrière, où la formule utilisée ici ne s'applique plus directement : c'est là que le réseau doit faire ses preuves.
+- Volatilité stochastique : c'est l'objet de la suite, [deep-pricing-heston](https://github.com/Fabichon/deep-pricing-heston).
+- Options à barrière, où la formule utilisée ici ne s'applique plus directement.
 
 ## Références
 
