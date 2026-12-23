@@ -115,7 +115,7 @@ def compute_autograd_greeks(
 
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
-        x = torch.as_tensor(x_raw_np[start:end], dtype=torch.float32, device=device)
+        x = torch.tensor(np.asarray(x_raw_np[start:end]), dtype=torch.float32, device=device)
         x.requires_grad_(True)
 
         c = model(x).squeeze(-1)

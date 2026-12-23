@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -129,3 +131,19 @@ def test_silu_gives_nonzero_gamma_while_relu_gives_zero_gamma():
     assert np.all(np.abs(g_silu["gamma"]) > 1e-7)
     np.testing.assert_allclose(g_relu["gamma"], 0.0, atol=1e-7)
 
+
+
+def test_autograd_greeks_accept_read_only_parameters():
+    """Les tableaux issus de pandas sont en lecture seule : pas d'avertissement attendu."""
+    from model import AsianPricingNet, compute_autograd_greeks
+
+    x = sample_option_parameters(4, seed=1)
+    model = AsianPricingNet(x_mean=x.mean(0), x_std=x.std(0), y_mean=10.0, y_std=5.0)
+    x.setflags(write=False)
+    torch.set_warn_always(True)  # sinon PyTorch n'avertit qu'une fois par processus
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compute_autograd_greeks(model, x, torch.device("cpu"))
+    finally:
+        torch.set_warn_always(False)
