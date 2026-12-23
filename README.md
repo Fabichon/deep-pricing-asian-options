@@ -30,7 +30,7 @@ $$\text{payoff} = \max\left(\frac{1}{M}\sum_{j=1}^{M} S_{t_j} - K,\ 0\right), \q
 
 Sous Black-Scholes, une somme de log-normales n'est pas log-normale : il n'y a pas de formule fermée exacte. La méthode générale est la simulation, mais un Monte Carlo précis coûte cher dès qu'on price des millions d'options ou de scénarios. L'idée est de payer ce coût une seule fois, pour entraîner un réseau.
 
-**Pourquoi Black-Scholes, alors ?** C'est un banc d'essai contrôlé. Il existe des approximations analytiques rapides (Turnbull & Wakeman, Curran, Rogers & Shi) et des bornes exactes, donc chaque résultat du réseau peut être vérifié. La méthode, elle, n'utilise pas la forme log-normale : elle vise les modèles où ces approximations n'existent pas ou se dégradent, comme la volatilité locale ou stochastique. Ce projet ne teste pas encore ces modèles.
+**Pourquoi Black-Scholes, alors ?** C'est un banc d'essai contrôlé. Il existe des approximations analytiques rapides (Turnbull & Wakeman, Curran, Rogers & Shi) et des bornes exactes, donc chaque résultat du réseau peut être vérifié. La méthode, elle, n'utilise pas la forme log-normale : elle vise les modèles où ces approximations n'existent pas ou deviennent bien plus lourdes. Sous volatilité stochastique, par exemple, la borne se généralise, mais par inversion de Fourier (Fusai & Kyriakou, 2016). Ce projet ne teste pas encore ces modèles.
 
 ## La méthode
 
@@ -159,7 +159,7 @@ Les tests vérifient notamment que l'option à une seule date redonne Black-Scho
 
 - Apprendre seulement l'écart avec le prix géométrique, pour garantir la borne inférieure par construction.
 - Labels à une seule trajectoire, le vrai régime de Huge & Savine, pour réduire le coût des données.
-- Volatilité stochastique (Heston) et options à barrière, où l'approximation analytique ne s'applique plus : c'est là que le réseau doit faire ses preuves.
+- Volatilité stochastique (Heston) et options à barrière, où la formule utilisée ici ne s'applique plus directement : c'est là que le réseau doit faire ses preuves.
 
 ## Références
 
@@ -168,6 +168,7 @@ Les tests vérifient notamment que l'option à une seule date redonne Black-Scho
 - Curran (1994), *Valuing Asian and Portfolio Options by Conditioning on the Geometric Mean Price*
 - Rogers & Shi (1995), *The Value of an Asian Option*
 - Broadie & Glasserman (1996), *Estimating Security Price Derivatives Using Simulation*
+- Fusai & Kyriakou (2016), *General Optimized Lower and Upper Bounds for Discrete and Continuous Arithmetic Asian Options*
 - Czarnecki et al. (2017), *Sobolev Training for Neural Networks*
 - Huge & Savine (2020), *Differential Machine Learning*
 
